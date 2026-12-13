@@ -98,7 +98,7 @@
     "@adonisjs/lucid": "22.5.1",
     "@tanstack/intent": "0.5.7",
     "@types/luxon": "3.7.6",
-    "@types/node": "26.6.11",
+    "@types/node": "26.6.12",
     "@types/pg": "8.23.1",
     "luxon": "3.7.2",
     "pg": "8.23.1",
