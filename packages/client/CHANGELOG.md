@@ -1,5 +1,11 @@
 # @adonis-agora/filter-client
 
+## 1.0.1
+
+### Patch Changes
+
+- [#228](https://github.com/DavideCarvalho/adonis-agora-filter/pull/228) [`6ef03c9`](https://github.com/DavideCarvalho/adonis-agora-filter/commit/6ef03c915a28aa6afac036a78159ea1f46971ca3) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - chore(deps): refresh dependency versions within patch/minor ranges.
+
 ## 1.0.0
 
 ### Major Changes
