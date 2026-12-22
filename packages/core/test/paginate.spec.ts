@@ -10,6 +10,7 @@ import { paginate } from '../src/paginate.js';
  */
 class FakeModelQuery {
   statements: string[] = [];
+  clones = 0;
   hasGroupBy = false;
   wrapResultsToModelInstances = true;
   knexQuery: { _method: string; _statements: unknown[] } = {
@@ -33,6 +34,7 @@ class FakeModelQuery {
     return { page, perPage };
   }
   clone() {
+    this.clones++;
     const count = new FakeModelQuery(this.total);
     count.statements = this.statements;
     count.exec = async () => {
@@ -95,9 +97,10 @@ async function run(total: number, page: number, perPage: number) {
 }
 
 describe('paginate', () => {
-  it('a short page is its own total — no count', async () => {
+  it('a short page is its own total — no count, no count query built', async () => {
     const { query, paginator } = await run(23, 3, 10);
     expect(query.statements).toEqual(['page']);
+    expect(query.clones).toBe(0);
     expect(paginator).toBeInstanceOf(ModelPaginator);
     expect(paginator.getMeta()).toEqual(expected(23, 10, 3));
     expect(paginator.all()).toHaveLength(3);
@@ -112,10 +115,12 @@ describe('paginate', () => {
   it('a full page, or an empty page past the first, counts', async () => {
     const full = await run(23, 2, 10);
     expect(full.query.statements).toEqual(['page', 'count']);
+    expect(full.query.clones).toBe(1);
     expect(full.paginator.total).toBe(23);
 
     const past = await run(23, 9, 10);
     expect(past.query.statements).toEqual(['page', 'count']);
+    expect(past.query.clones).toBe(1);
     expect(past.paginator.getMeta()).toEqual(expected(23, 10, 9));
   });
 

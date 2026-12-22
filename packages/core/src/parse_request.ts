@@ -77,15 +77,18 @@ function isStructuredFilterList(value: unknown): value is ColumnFilter[] {
  * and structured `build()` emit. Non-string entries are ignored.
  */
 export function parseDistinct(distinct: unknown): string[] {
-  let raw: string[] = [];
-  if (typeof distinct === 'string') raw = distinct.split(',');
-  else if (Array.isArray(distinct))
-    raw = distinct.filter((s): s is string => typeof s === 'string');
-
   const out: string[] = [];
-  for (const entry of raw) {
-    const field = entry.trim();
-    if (field.length > 0 && !out.includes(field)) out.push(field);
+  if (typeof distinct === 'string') {
+    for (const entry of distinct.split(',')) {
+      const field = entry.trim();
+      if (field.length > 0 && !out.includes(field)) out.push(field);
+    }
+  } else if (Array.isArray(distinct)) {
+    for (const entry of distinct) {
+      if (typeof entry !== 'string') continue;
+      const field = entry.trim();
+      if (field.length > 0 && !out.includes(field)) out.push(field);
+    }
   }
   return out;
 }
@@ -109,16 +112,22 @@ export function parseSort(sort: unknown): SortItem[] {
     return items;
   }
 
-  let raw: string[] = [];
-  if (typeof sort === 'string') raw = sort.split(',');
-  else if (Array.isArray(sort)) raw = sort.filter((s): s is string => typeof s === 'string');
-
   const items: SortItem[] = [];
-  for (const entry of raw) {
-    const field = entry.trim();
-    if (field.length === 0) continue;
-    if (field.startsWith('-')) items.push({ field: field.slice(1), direction: 'desc' });
-    else items.push({ field, direction: 'asc' });
+  if (typeof sort === 'string') {
+    for (const entry of sort.split(',')) {
+      const field = entry.trim();
+      if (field.length === 0) continue;
+      if (field.startsWith('-')) items.push({ field: field.slice(1), direction: 'desc' });
+      else items.push({ field, direction: 'asc' });
+    }
+  } else if (Array.isArray(sort)) {
+    for (const entry of sort) {
+      if (typeof entry !== 'string') continue;
+      const field = entry.trim();
+      if (field.length === 0) continue;
+      if (field.startsWith('-')) items.push({ field: field.slice(1), direction: 'desc' });
+      else items.push({ field, direction: 'asc' });
+    }
   }
   return items;
 }
@@ -169,33 +178,45 @@ export function parseFilterRequest(qs: Record<string, unknown>): FilterInput {
 
   const filters: ColumnFilter[] = [];
   if (qs.filter != null && typeof qs.filter === 'object' && !Array.isArray(qs.filter)) {
-    for (const [field, value] of Object.entries(qs.filter as Record<string, unknown>)) {
+    const filterObject = qs.filter as Record<string, unknown>;
+    for (const field of Object.keys(filterObject)) {
+      const value = filterObject[field];
       if (field === 'where' && isStructuredFilterList(value)) {
-        filters.push(...value);
+        for (const filter of value) filters.push(filter);
         continue;
       }
-      filters.push(...toColumnFilters(field, value));
+      for (const filter of toColumnFilters(field, value)) filters.push(filter);
     }
   }
   // OR/AND groups serialize to a top-level `where[0][field]=…`, with no `filter`
   // wrapper, so they decode beside `filter` rather than inside it.
-  if (isStructuredFilterList(qs.where)) filters.push(...qs.where);
+  if (isStructuredFilterList(qs.where)) {
+    for (const filter of qs.where) filters.push(filter);
+  }
   if (filters.length > 0) out.filters = filters;
 
-  const sort = parseSort(qs.sort);
-  if (sort.length > 0) out.sort = sort;
+  if (qs.sort !== undefined) {
+    const sort = parseSort(qs.sort);
+    if (sort.length > 0) out.sort = sort;
+  }
 
-  const distinct = parseDistinct(qs.distinct);
-  if (distinct.length > 0) out.distinct = distinct;
+  if (qs.distinct !== undefined) {
+    const distinct = parseDistinct(qs.distinct);
+    if (distinct.length > 0) out.distinct = distinct;
+  }
 
   if (typeof qs.search === 'string' && qs.search.length > 0) out.search = qs.search;
 
-  const { page, size } = parsePagination(qs);
-  if (page !== undefined) out.page = page;
-  if (size !== undefined) out.size = size;
+  if (qs.page !== undefined || qs.size !== undefined || qs.paginate !== undefined) {
+    const { page, size } = parsePagination(qs);
+    if (page !== undefined) out.page = page;
+    if (size !== undefined) out.size = size;
+  }
 
-  const groupByCount = parseGroupByCount(qs.groupByCount);
-  if (groupByCount !== undefined) out.groupByCount = groupByCount;
+  if (qs.groupByCount !== undefined) {
+    const groupByCount = parseGroupByCount(qs.groupByCount);
+    if (groupByCount !== undefined) out.groupByCount = groupByCount;
+  }
 
   return out;
 }

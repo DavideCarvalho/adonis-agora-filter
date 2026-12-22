@@ -240,4 +240,22 @@ describe('specToFilterConfig', () => {
     expect(sortable('createdAt')).toBe(true); // server default, not otherwise sortable
     expect(sortable('secret')).toBe(false);
   });
+
+  it('returns a fresh config per call, unaffected by mutations of an earlier one', () => {
+    const spec = defineFilter({
+      filterable: ['name'],
+      sortable: ['name'],
+      defaultSize: 10,
+    });
+    const first = specToFilterConfig(spec);
+    const second = specToFilterConfig(spec);
+    expect(first).not.toBe(second);
+    expect(first.allowed).not.toBe(second.allowed);
+    expect(first.sortable).not.toBe(second.sortable);
+    first.allowed = () => true;
+    first.defaultSize = 99;
+    const third = specToFilterConfig(spec);
+    expect(third.allowed('secret')).toBe(false);
+    expect(third.defaultSize).toBe(10);
+  });
 });

@@ -6,6 +6,7 @@ import {
 } from './operators.js';
 
 const operatorSet = new Set<string>(FILTER_OPERATORS);
+const FIELD_NAME_RE = /^[a-zA-Z_][a-zA-Z0-9_.]*$/;
 
 /**
  * Normalizes an operator string to its canonical {@link FilterOperator},
@@ -107,7 +108,7 @@ export function validateColumnFilter(filter: ColumnFilter, depth = 0): void {
     throw new InvalidColumnFilterError('Column filter "field" must be a non-empty string.');
   }
   // Reject field names that contain SQL-unsafe characters
-  if (!/^[a-zA-Z_][a-zA-Z0-9_.]*$/.test(filter.field)) {
+  if (!FIELD_NAME_RE.test(filter.field)) {
     throw new InvalidColumnFilterError(
       `Column filter field "${filter.field}" contains invalid characters. Only letters, digits, underscores, and dots are allowed.`,
     );

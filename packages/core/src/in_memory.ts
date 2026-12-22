@@ -191,6 +191,8 @@ export function defineCollection<T extends object>(
 
 type Predicate<T> = (row: T) => boolean;
 
+type RowReader<T> = (row: T) => unknown;
+
 /** Sentinel for a not-yet-read sort value (`undefined` is a legitimate read result). */
 const UNREAD: unique symbol = Symbol('unread');
 
@@ -295,6 +297,77 @@ function compare(
   return a === b ? 0 : undefined;
 }
 
+/** Sentinel for a non-nil sort value `normalize` could not cast (compareValues treats it as equal). */
+const UNCASTABLE: unique symbol = Symbol('uncastable');
+/** Sentinel for a nil sort value in pre-normalized sort entries. */
+const NIL_SORT: unique symbol = Symbol('nil-sort');
+
+/** Compare two already-normalized scalars of a fixed kind (the tail of {@link compare}). */
+function compareNormalized(a: unknown, b: unknown, kind: FilterFieldKind): number | undefined {
+  if (kind === 'number' || kind === 'date') return (a as number) - (b as number);
+  if (kind === 'boolean') return Number(a) - Number(b);
+  if (kind === 'string') {
+    return (a as string) < (b as string) ? -1 : (a as string) > (b as string) ? 1 : 0;
+  }
+  return a === b ? 0 : undefined;
+}
+
+/**
+ * Pre-normalize a comparand once per leaf instead of on every row comparison. For a declared
+ * scalar kind the comparand is normalized a single time; for `json`/`unknown` the kind is inferred
+ * from each row value, so the comparand is cached per inferred kind.
+ */
+function makeComparer(
+  comparand: unknown,
+  declared: FilterFieldKind,
+): (rowValue: unknown) => number | undefined {
+  if (declared === 'json' || declared === 'unknown') {
+    const normalizedByKind = new Map<FilterFieldKind, unknown>();
+    return (rowValue) => {
+      const kind = inferKind(rowValue);
+      const a = normalize(rowValue, kind);
+      let b = normalizedByKind.get(kind);
+      if (b === undefined) {
+        b = normalize(comparand, kind);
+        normalizedByKind.set(kind, b);
+      }
+      if (a === undefined || b === undefined) return undefined;
+      if (typeof a === 'number' && typeof b === 'number') return a - b;
+      if (typeof a === 'boolean' && typeof b === 'boolean') return Number(a) - Number(b);
+      if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : a > b ? 1 : 0;
+      return a === b ? 0 : undefined;
+    };
+  }
+  const b = normalize(comparand, declared);
+  if (b === undefined) return () => undefined;
+  switch (declared) {
+    case 'number':
+    case 'date': {
+      const target = b as number;
+      return (rowValue) => {
+        const a = normalize(rowValue, declared);
+        return a === undefined ? undefined : (a as number) - target;
+      };
+    }
+    case 'boolean': {
+      const target = b as boolean;
+      return (rowValue) => {
+        const a = normalize(rowValue, 'boolean');
+        return a === undefined ? undefined : Number(a) - Number(target);
+      };
+    }
+    case 'string': {
+      const target = b as string;
+      return (rowValue) => {
+        const a = normalize(rowValue, 'string') as string;
+        return a < target ? -1 : a > target ? 1 : 0;
+      };
+    }
+    default:
+      return (rowValue) => compare(rowValue, comparand, declared);
+  }
+}
+
 /** Compile a LIKE pattern (backslash escapes, `%`, `_`) into an anchored RegExp. */
 function likeToRegExp(pattern: string, caseInsensitive: boolean): RegExp {
   let source = '';
@@ -368,6 +441,8 @@ export class InMemoryQueryBuilder<T extends object> implements QueryBuilderLike 
   private offsetCount: number | undefined;
   /** Lazily-built readers for to-one relation hops, so a dotted read does not allocate per row. */
   private relationReaders: Map<string, InMemoryQueryBuilder<object>> | undefined;
+  /** Compiled row readers per (unqualified) path, so hot loops skip path parsing per row. */
+  private pathReaders: Map<string, RowReader<T>> | undefined;
 
   constructor(
     readonly collection: InMemoryCollection<T>,
@@ -430,6 +505,71 @@ export class InMemoryQueryBuilder<T extends object> implements QueryBuilderLike 
     return reader;
   }
 
+  /**
+   * Compile a path into a row reader once. Simple paths become a direct virtual-getter call or an
+   * own-property check; dotted paths resolve lazily on first use so an invalid relation path still
+   * throws at read time (not at clause construction) exactly like {@link read}.
+   */
+  private compileReader(rawPath: string): RowReader<T> {
+    this.pathReaders ??= new Map();
+    let reader = this.pathReaders.get(rawPath);
+    if (reader !== undefined) return reader;
+    const path = this.unqualify(rawPath);
+    const dot = path.indexOf('.');
+    if (dot === -1) {
+      const declared = this.field(path);
+      if (declared?.get) {
+        const get = declared.get;
+        reader = (row) => get(row);
+      } else {
+        reader = (row) =>
+          Object.hasOwn(row, path) ? (row as Record<string, unknown>)[path] : undefined;
+      }
+    } else {
+      const head = path.slice(0, dot);
+      const rest = path.slice(dot + 1);
+      let resolved: { relation: InMemoryRelation<T>; restReader: RowReader<object> } | undefined;
+      reader = (row) => {
+        if (resolved === undefined) {
+          const relation = this.collection.$relations[head];
+          if (!relation) {
+            throw new InMemoryQueryError(
+              `"${rawPath}" crosses "${head}", which is not a relation declared on this collection.`,
+            );
+          }
+          if (relation.kind === 'one-to-many' || relation.kind === 'many-to-many') {
+            throw new InMemoryQueryError(
+              `"${rawPath}" reads through the to-many relation "${head}" — only a filter (EXISTS) can cross it.`,
+            );
+          }
+          resolved = {
+            relation,
+            restReader: this.relationReader(head, relation).compileReader(rest),
+          };
+        }
+        const value = resolved.relation.get(row);
+        if (isNil(value)) return undefined;
+        let related: unknown;
+        if (Array.isArray(value)) {
+          related = undefined;
+          for (let i = 0; i < value.length; i++) {
+            const candidate = value[i];
+            if (!isNil(candidate)) {
+              related = candidate;
+              break;
+            }
+          }
+        } else {
+          related = value;
+        }
+        if (related === undefined) return undefined;
+        return resolved.restReader(related as object);
+      };
+    }
+    this.pathReaders.set(rawPath, reader);
+    return reader;
+  }
+
   /** The declared kind of a path (following to-one relations), or `unknown`. */
   private kindOf(rawPath: string): { kind: FilterFieldKind; array: boolean } {
     const path = this.unqualify(rawPath);
@@ -450,16 +590,33 @@ export class InMemoryQueryBuilder<T extends object> implements QueryBuilderLike 
     path: string,
     match: (element: unknown, kind: FilterFieldKind) => boolean | undefined,
     negated = false,
+    kindInfo?: { kind: FilterFieldKind; array: boolean },
   ): Predicate<T> {
-    const { kind, array } = this.kindOf(path);
+    const { kind, array } = kindInfo ?? this.kindOf(path);
+    const reader = this.compileReader(path);
     return (row) => {
-      const value = this.read(row, path);
+      const value = reader(row);
       if (isNil(value)) return false;
       if (array || (Array.isArray(value) && (kind === 'unknown' || kind === 'json'))) {
-        const elements = (Array.isArray(value) ? value : [value]).filter((e) => !isNil(e));
-        const results = elements.map((e) => match(e, kind));
-        if (negated) return results.every((r) => r === false);
-        return results.some((r) => r === true);
+        if (!Array.isArray(value)) {
+          const result = match(value, kind);
+          if (result === undefined) return false;
+          return negated ? !result : result;
+        }
+        if (negated) {
+          for (let i = 0; i < value.length; i++) {
+            const element = value[i];
+            if (isNil(element)) continue;
+            if (match(element, kind) !== false) return false;
+          }
+          return true;
+        }
+        for (let i = 0; i < value.length; i++) {
+          const element = value[i];
+          if (isNil(element)) continue;
+          if (match(element, kind) === true) return true;
+        }
+        return false;
       }
       const result = match(value, kind);
       if (result === undefined) return false;
@@ -468,13 +625,16 @@ export class InMemoryQueryBuilder<T extends object> implements QueryBuilderLike 
   }
 
   private equalsLeaf(path: string, value: unknown, negated: boolean): Predicate<T> {
+    const kindInfo = this.kindOf(path);
+    const compareTo = makeComparer(value, kindInfo.kind);
     return this.leaf(
       path,
-      (e, kind) => {
-        const c = compare(e, value, kind);
+      (e) => {
+        const c = compareTo(e);
         return c === undefined ? undefined : c === 0;
       },
       negated,
+      kindInfo,
     );
   }
 
@@ -488,16 +648,34 @@ export class InMemoryQueryBuilder<T extends object> implements QueryBuilderLike 
       case '>':
       case '>=':
       case '<':
-      case '<=':
+      case '<=': {
         if (isNil(value)) return () => false;
-        return this.leaf(path, (e, kind) => {
-          const c = compare(e, value, kind);
-          if (c === undefined) return undefined;
-          if (operator === '>') return c > 0;
-          if (operator === '>=') return c >= 0;
-          if (operator === '<') return c < 0;
-          return c <= 0;
-        });
+        const kindInfo = this.kindOf(path);
+        const compareTo = makeComparer(value, kindInfo.kind);
+        let match: (e: unknown) => boolean | undefined;
+        if (operator === '>') {
+          match = (e) => {
+            const c = compareTo(e);
+            return c === undefined ? undefined : c > 0;
+          };
+        } else if (operator === '>=') {
+          match = (e) => {
+            const c = compareTo(e);
+            return c === undefined ? undefined : c >= 0;
+          };
+        } else if (operator === '<') {
+          match = (e) => {
+            const c = compareTo(e);
+            return c === undefined ? undefined : c < 0;
+          };
+        } else {
+          match = (e) => {
+            const c = compareTo(e);
+            return c === undefined ? undefined : c <= 0;
+          };
+        }
+        return this.leaf(path, match, false, kindInfo);
+      }
       default:
         throw new InMemoryQueryError(`Unsupported comparison operator "${operator}".`);
     }
@@ -509,39 +687,48 @@ export class InMemoryQueryBuilder<T extends object> implements QueryBuilderLike 
     if (values.length === 0) return () => negated;
     if (negated && values.some(isNil)) return () => false;
     const candidates = values.filter((v) => !isNil(v));
+    const kindInfo = this.kindOf(path);
+    const comparers = candidates.map((candidate) => makeComparer(candidate, kindInfo.kind));
     return this.leaf(
       path,
-      (e, kind) => {
+      (e) => {
         let unknown = false;
-        for (const candidate of candidates) {
-          const c = compare(e, candidate, kind);
+        for (let i = 0; i < comparers.length; i++) {
+          const c = comparers[i]!(e);
           if (c === 0) return true;
           if (c === undefined) unknown = true;
         }
         return unknown ? undefined : false;
       },
       negated,
+      kindInfo,
     );
   }
 
   private betweenLeaf(path: string, range: [unknown, unknown], negated: boolean): Predicate<T> {
     const [low, high] = Array.isArray(range) ? range : [undefined, undefined];
     if (isNil(low) || isNil(high)) return () => false;
+    const kindInfo = this.kindOf(path);
+    const loCompare = makeComparer(low, kindInfo.kind);
+    const hiCompare = makeComparer(high, kindInfo.kind);
     return this.leaf(
       path,
-      (e, kind) => {
-        const lo = compare(e, low, kind);
-        const hi = compare(e, high, kind);
+      (e) => {
+        const lo = loCompare(e);
+        const hi = hiCompare(e);
         if (lo === undefined || hi === undefined) return undefined;
         return lo >= 0 && hi <= 0;
       },
       negated,
+      kindInfo,
     );
   }
 
   private likeLeaf(path: string, pattern: string): Predicate<T> {
     const regex = likeToRegExp(pattern, true);
-    return this.leaf(path, (e) => regex.test(stringify(e)));
+    return this.leaf(path, (e, kind) =>
+      regex.test(kind === 'string' && typeof e === 'string' ? e : stringify(e)),
+    );
   }
 
   private add(test: Predicate<T>, or = false): this {
@@ -562,16 +749,20 @@ export class InMemoryQueryBuilder<T extends object> implements QueryBuilderLike 
    * them — `a AND b OR c` — so AND binds tighter than OR, exactly as the emitted SQL would.
    */
   matches(row: T): boolean {
+    const clauses = this.clauses;
+    const length = clauses.length;
+    if (length === 0) return true;
     let result = false;
     let segment = true;
-    this.clauses.forEach((clause, index) => {
-      if (clause.or && index > 0) {
+    for (let i = 0; i < length; i++) {
+      const clause = clauses[i]!;
+      if (clause.or && i > 0) {
         result ||= segment;
         segment = true;
       }
-      segment &&= clause.test(row);
-    });
-    return this.clauses.length === 0 ? true : result || segment;
+      if (segment) segment = clause.test(row);
+    }
+    return result || segment;
   }
 
   // -- QueryBuilderLike -------------------------------------------------------------------------
@@ -629,11 +820,13 @@ export class InMemoryQueryBuilder<T extends object> implements QueryBuilderLike 
   }
 
   whereNull(column: string): this {
-    return this.add((row) => isNil(this.read(row, column)));
+    const reader = this.compileReader(column);
+    return this.add((row) => isNil(reader(row)));
   }
 
   whereNotNull(column: string): this {
-    return this.add((row) => !isNil(this.read(row, column)));
+    const reader = this.compileReader(column);
+    return this.add((row) => !isNil(reader(row)));
   }
 
   whereBetween(column: string, range: [unknown, unknown]): this {
@@ -727,34 +920,57 @@ export class InMemoryQueryBuilder<T extends object> implements QueryBuilderLike 
    */
   private sortRows(rows: T[]): T[] {
     const sorts = this.sorts;
-    const kinds: (FilterFieldKind | undefined)[] = new Array(sorts.length);
-    const entries = rows.map((row) => ({
-      row,
-      values: new Array<unknown>(sorts.length).fill(UNREAD),
-    }));
+    const sortCount = sorts.length;
+    const kinds: FilterFieldKind[] = new Array(sortCount);
+    const readers: RowReader<T>[] = new Array(sortCount);
+    const fixed: boolean[] = new Array(sortCount);
+    for (let i = 0; i < sortCount; i++) {
+      const field = (sorts[i] as SortItem).field;
+      const kind = this.kindOf(field).kind;
+      kinds[i] = kind;
+      readers[i] = this.compileReader(field);
+      fixed[i] = kind !== 'json' && kind !== 'unknown';
+    }
+    const entries: { row: T; values: unknown[] }[] = new Array(rows.length);
+    for (let i = 0; i < rows.length; i++) {
+      entries[i] = {
+        row: rows[i]!,
+        values: new Array<unknown>(sortCount).fill(UNREAD),
+      };
+    }
     const valueAt = (entry: { row: T; values: unknown[] }, i: number): unknown => {
       let value = entry.values[i];
       if (value === UNREAD) {
-        value = this.read(entry.row, (sorts[i] as SortItem).field);
+        const raw = readers[i]!(entry.row);
+        if (fixed[i]) {
+          value = isNil(raw) ? NIL_SORT : (normalize(raw, kinds[i]!) ?? UNCASTABLE);
+        } else {
+          value = raw;
+        }
         entry.values[i] = value;
       }
       return value;
     };
     entries.sort((a, b) => {
-      for (let i = 0; i < sorts.length; i++) {
+      for (let i = 0; i < sortCount; i++) {
         const va = valueAt(a, i);
         const vb = valueAt(b, i);
-        let kind = kinds[i];
-        if (kind === undefined) {
-          kind = this.kindOf((sorts[i] as SortItem).field).kind;
-          kinds[i] = kind;
+        let c: number;
+        if (fixed[i]) {
+          if (va === NIL_SORT) c = vb === NIL_SORT ? 0 : 1;
+          else if (vb === NIL_SORT) c = -1;
+          else if (va === UNCASTABLE || vb === UNCASTABLE) c = 0;
+          else c = compareNormalized(va, vb, kinds[i]!) ?? 0;
+        } else {
+          c = this.compareValues(va, vb, kinds[i]!);
         }
-        const c = this.compareValues(va, vb, kind);
         if (c !== 0) return (sorts[i] as SortItem).direction === 'desc' ? -c : c;
       }
       return 0;
     });
-    return entries.map((entry) => entry.row);
+    const out: T[] = new Array(entries.length);
+    for (let i = 0; i < entries.length; i++) out[i] = entries[i]!.row;
+    return out;
   }
 
   /** Ascending comparison with NULLs sorting last (so NULLS FIRST once a desc sort negates it). */
@@ -766,7 +982,18 @@ export class InMemoryQueryBuilder<T extends object> implements QueryBuilderLike 
 
   /** Filter + sort (+ distinct / projection / aggregation), before limit/offset. */
   private evaluate(): T[] {
-    const matched = this.rows.filter((row) => this.matches(row));
+    let matched: T[];
+    if (this.clauses.length === 0) {
+      matched = this.rows as T[];
+    } else {
+      const rows = this.rows;
+      const out: T[] = [];
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i]!;
+        if (this.matches(row)) out.push(row);
+      }
+      matched = out;
+    }
     if (this.groups.length > 0) return this.aggregate(matched) as unknown as T[];
 
     const sorted = this.sorts.length > 0 && matched.length > 1 ? this.sortRows(matched) : matched;
@@ -777,11 +1004,12 @@ export class InMemoryQueryBuilder<T extends object> implements QueryBuilderLike 
       const fields = this.distinctFields;
       const names = fields.map((field) => this.unqualify(field));
       const kinds = fields.map((field) => this.kindOf(field).kind);
+      const readers = fields.map((field) => this.compileReader(field));
       for (const row of sorted) {
         const projected: Record<string, unknown> = {};
         const key: unknown[] = [];
         for (let i = 0; i < fields.length; i++) {
-          const value = this.read(row, fields[i] as string);
+          const value = readers[i]!(row);
           projected[names[i] as string] = value;
           key.push(normalize(value, kinds[i] as FilterFieldKind) ?? null);
         }
@@ -795,9 +1023,13 @@ export class InMemoryQueryBuilder<T extends object> implements QueryBuilderLike 
     }
 
     if (this.selects.length > 0) {
+      const selects = this.selects.map(({ expr, alias }) => ({
+        reader: this.compileReader(expr),
+        alias,
+      }));
       return sorted.map((row) => {
         const projected: Record<string, unknown> = {};
-        for (const { expr, alias } of this.selects) projected[alias] = this.read(row, expr);
+        for (const { reader, alias } of selects) projected[alias] = reader(row);
         return projected as T;
       });
     }

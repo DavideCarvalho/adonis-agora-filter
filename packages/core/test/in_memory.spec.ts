@@ -524,4 +524,29 @@ describe('in-memory adapter — SQL-only features fail loudly', () => {
   it('never reads inherited properties for undeclared fields', () => {
     expect(ids(where({ field: 'constructor', operator: 'isNotNull' }))).toEqual([]);
   });
+
+  it('keeps uncastable values unknown in filters and nil-last in sorts', () => {
+    const col = defineCollection<{ id: number; age: number | string | null }>({
+      fields: { id: 'number', age: 'number' },
+    });
+    const data = [
+      { id: 1, age: 'oops' },
+      { id: 2, age: 30 },
+      { id: 3, age: 40 },
+      { id: 4, age: null },
+    ];
+    const run = (input: FilterInput) =>
+      filterInMemory(col, data, input, { allowed: '*', maxSize: 100 }).data.map((r) => r.id);
+    // SQL: an uncastable comparison is unknown, so it matches neither the condition nor its negation.
+    expect(run(where({ field: 'age', operator: 'gte', value: 30 }))).toEqual([2, 3]);
+    expect(run(where({ field: 'age', operator: 'notEquals', value: 30 }))).toEqual([3]);
+    // Uncastable sort values compare equal to castable ones (0), while NULL still sorts last/first.
+    expect(run({ sort: [{ field: 'age', direction: 'asc' }] }).at(-1)).toBe(4);
+    expect(run({ sort: [{ field: 'age', direction: 'desc' }] })[0]).toBe(4);
+  });
+
+  it('does not validate a dotted path until a row is actually read', () => {
+    expect(users.query([]).whereNull('ghost.name').all()).toEqual([]);
+    expect(() => users.query(rows).whereNull('ghost.name').all()).toThrow(InMemoryQueryError);
+  });
 });
