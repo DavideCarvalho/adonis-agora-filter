@@ -1,5 +1,11 @@
 # @adonis-agora/filter
 
+## 1.0.3
+
+### Patch Changes
+
+- [#242](https://github.com/DavideCarvalho/adonis-agora-filter/pull/242) [`2fdf2fb`](https://github.com/DavideCarvalho/adonis-agora-filter/commit/2fdf2fbf74e9db2f47b77744a1a08ab96cfd5484) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Speed up hot paths: cache the internal spec config per spec, defer and cache the paginate count query/Lucid imports on short pages, compile lazy in-memory row readers and pre-normalize filter comparands and sort keys, and trim allocations in request parsing and the runner.
+
 ## 1.0.2
 
 ### Patch Changes
