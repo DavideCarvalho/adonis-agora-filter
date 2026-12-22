@@ -51,6 +51,18 @@ describe('parseFilterRequest', () => {
   it('returns an empty input for an empty query', () => {
     expect(parseFilterRequest({})).toEqual({});
   });
+
+  it('ignores absent or nullish optional params', () => {
+    expect(
+      parseFilterRequest({
+        sort: null,
+        distinct: null,
+        page: null,
+        size: null,
+        groupByCount: null,
+      }),
+    ).toEqual({});
+  });
 });
 
 describe('parseDistinct', () => {

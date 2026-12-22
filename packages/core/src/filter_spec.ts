@@ -520,6 +520,12 @@ function pathAllowed(
   relations: Record<string, RelationSpec>,
   maxDepth: number,
 ): boolean {
+  // Fast path for a base column (no relation hop): avoid `split('.')` on the
+  // common case where the field has no dot.
+  if (field.indexOf('.') === -1) {
+    if (field.length === 0 || BLOCKED_SEGMENTS.has(field)) return false;
+    return columnAllowed(kind === 'filterable' ? baseFilterable : baseSortable, field);
+  }
   const segments = field.split('.');
 
   // Base column (no relation hop).
@@ -676,4 +682,22 @@ export function specToFilterConfig(spec: FilterSpec): FilterConfig {
     ...(spec.maxSize !== undefined && { maxSize: spec.maxSize }),
     throwOnInvalid: spec.throwOnInvalid,
   };
+}
+
+/**
+ * Internal per-spec cache of {@link specToFilterConfig}: a {@link FilterSpec} is
+ * frozen at definition time and the runner never mutates its config, so the
+ * derived allow-list closures/Set can be reused across requests. The public
+ * `specToFilterConfig` stays fresh per call for callers that want their own
+ * copy; internal request helpers use this cache.
+ */
+const configCache = new WeakMap<FilterSpec, FilterConfig>();
+
+export function cachedFilterConfig(spec: FilterSpec): FilterConfig {
+  let cached = configCache.get(spec);
+  if (cached === undefined) {
+    cached = specToFilterConfig(spec);
+    configCache.set(spec, cached);
+  }
+  return cached;
 }

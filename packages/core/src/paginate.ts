@@ -99,16 +99,35 @@ export function paginate(query: object, page: number, perPage: number): unknown 
   return pageThenCount(q, page, perPage);
 }
 
+// Lucid is imported lazily so this module never hard-imports it; cache the
+// module promises so repeated paginate calls don't pay the dynamic-import
+// resolution cost on every page. A failed import clears the cache so a retry
+// behaves like the uncached import.
+let lucidOrmModule: Promise<typeof import('@adonisjs/lucid/orm')> | undefined;
+let lucidDatabaseModule: Promise<typeof import('@adonisjs/lucid/database')> | undefined;
+
+function loadLucidOrm(): Promise<typeof import('@adonisjs/lucid/orm')> {
+  if (lucidOrmModule === undefined) {
+    lucidOrmModule = import('@adonisjs/lucid/orm').catch((error) => {
+      lucidOrmModule = undefined;
+      throw error;
+    });
+  }
+  return lucidOrmModule;
+}
+
+function loadLucidDatabase(): Promise<typeof import('@adonisjs/lucid/database')> {
+  if (lucidDatabaseModule === undefined) {
+    lucidDatabaseModule = import('@adonisjs/lucid/database').catch((error) => {
+      lucidDatabaseModule = undefined;
+      throw error;
+    });
+  }
+  return lucidDatabaseModule;
+}
+
 async function pageThenCount(q: LucidModelQuery, page: number, perPage: number): Promise<unknown> {
   const isFetchCall = q.wrapResultsToModelInstances && q.knexQuery._method === 'select';
-  const countQuery = q
-    .clone()
-    .clearOrder()
-    .clearLimit()
-    .clearOffset()
-    .clearSelect()
-    .count('* as total')
-    .pojo();
 
   const results = await q.forPage(page, perPage).execQuery();
 
@@ -116,12 +135,22 @@ async function pageThenCount(q: LucidModelQuery, page: number, perPage: number):
   if (results.length < perPage && (results.length > 0 || page === 1)) {
     total = (page - 1) * perPage + results.length;
   } else {
+    // Build the count query only when it is actually needed: a short page is
+    // its own total, so the clone/clear/count/pojo chain is skipped entirely.
+    const countQuery = q
+      .clone()
+      .clearOrder()
+      .clearLimit()
+      .clearOffset()
+      .clearSelect()
+      .count('* as total')
+      .pojo();
     const aggregate = await countQuery.exec();
     total = q.hasGroupBy ? aggregate.length : aggregate[0]?.total;
   }
 
-  const { ModelPaginator } = await import('@adonisjs/lucid/orm');
-  const { SimplePaginator } = await import('@adonisjs/lucid/database');
+  const { ModelPaginator } = await loadLucidOrm();
+  const { SimplePaginator } = await loadLucidDatabase();
   const Paginator = (q.wrapResultsToModelInstances
     ? ModelPaginator
     : SimplePaginator) as unknown as new (

@@ -112,11 +112,11 @@ function coerceFilterForField(
   fieldTypes: FilterConfig['fieldTypes'],
 ): { ok: true; value: unknown } | { ok: false; reason: string } {
   const kind = fieldTypes?.[filter.field]?.kind;
-  if (!kind || PATTERN_OPERATORS.has(String(filter.operator))) {
+  if (!kind || PATTERN_OPERATORS.has(filter.operator)) {
     return { ok: true, value: filter.value };
   }
 
-  if (ARRAY_OPERATORS.has(String(filter.operator)) && Array.isArray(filter.value)) {
+  if (ARRAY_OPERATORS.has(filter.operator) && Array.isArray(filter.value)) {
     const out: unknown[] = [];
     for (const element of filter.value) {
       const r = coerceFilterValue(element, kind);
@@ -167,15 +167,19 @@ function prune(
   }
 
   if (filter.AND) {
-    const kept = filter.AND.map((f) => prune(f, allowed, throwOnInvalid, fieldTypes)).filter(
-      (f): f is ColumnFilter => f !== null,
-    );
+    const kept: ColumnFilter[] = [];
+    for (const child of filter.AND) {
+      const pruned = prune(child, allowed, throwOnInvalid, fieldTypes);
+      if (pruned !== null) kept.push(pruned);
+    }
     if (kept.length > 0) next.AND = kept;
   }
   if (filter.OR) {
-    const kept = filter.OR.map((f) => prune(f, allowed, throwOnInvalid, fieldTypes)).filter(
-      (f): f is ColumnFilter => f !== null,
-    );
+    const kept: ColumnFilter[] = [];
+    for (const child of filter.OR) {
+      const pruned = prune(child, allowed, throwOnInvalid, fieldTypes);
+      if (pruned !== null) kept.push(pruned);
+    }
     if (kept.length > 0) next.OR = kept;
   }
 
@@ -205,15 +209,22 @@ export function applyFilterConditions(
     // declaration IS its allow-list) and NEVER run through the column
     // alias/validate/allow-list path below. Everything else is a normal column
     // filter. Checked before alias resolution so a computed key is not remapped.
-    const columnFilters: ColumnFilter[] = [];
-    for (const filter of input.filters) {
-      if (isComputedLeaf(filter, config.computed)) {
-        const source = config.computed?.[filter.field] as NonNullable<ComputedFields[string]>;
-        const existence = countExistencePredicate(source, config.table ?? '', filter);
-        if (existence) qb.whereRaw(existence);
-        else applyComputedField(qb, resolveComputedExpression(source, config.table ?? ''), filter);
-      } else {
-        columnFilters.push(filter);
+    let columnFilters: ColumnFilter[];
+    if (config.computed === undefined) {
+      // No computed fields declared: every filter is a normal column filter.
+      columnFilters = input.filters;
+    } else {
+      columnFilters = [];
+      for (const filter of input.filters) {
+        if (isComputedLeaf(filter, config.computed)) {
+          const source = config.computed?.[filter.field] as NonNullable<ComputedFields[string]>;
+          const existence = countExistencePredicate(source, config.table ?? '', filter);
+          if (existence) qb.whereRaw(existence);
+          else
+            applyComputedField(qb, resolveComputedExpression(source, config.table ?? ''), filter);
+        } else {
+          columnFilters.push(filter);
+        }
       }
     }
 
@@ -227,9 +238,11 @@ export function applyFilterConditions(
         : columnFilters;
       // Structural validation next (operator/value shape, depth, field charset).
       validateColumnFilters(aliased);
-      const safe = aliased
-        .map((f) => prune(f, config.allowed, throwOnInvalid, config.fieldTypes))
-        .filter((f): f is ColumnFilter => f !== null);
+      const safe: ColumnFilter[] = [];
+      for (const filter of aliased) {
+        const pruned = prune(filter, config.allowed, throwOnInvalid, config.fieldTypes);
+        if (pruned !== null) safe.push(pruned);
+      }
       if (safe.length > 0) {
         applyColumnFilters(qb, safe);
       }
