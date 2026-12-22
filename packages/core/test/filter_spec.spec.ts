@@ -241,21 +241,21 @@ describe('specToFilterConfig', () => {
     expect(sortable('secret')).toBe(false);
   });
 
-  it('returns a fresh config per call, unaffected by mutations of an earlier one', () => {
+  it('memoizes and freezes the config per spec', () => {
     const spec = defineFilter({
       filterable: ['name'],
       sortable: ['name'],
+      searchable: ['name'],
       defaultSize: 10,
     });
     const first = specToFilterConfig(spec);
     const second = specToFilterConfig(spec);
-    expect(first).not.toBe(second);
-    expect(first.allowed).not.toBe(second.allowed);
-    expect(first.sortable).not.toBe(second.sortable);
-    first.allowed = () => true;
-    first.defaultSize = 99;
-    const third = specToFilterConfig(spec);
-    expect(third.allowed('secret')).toBe(false);
-    expect(third.defaultSize).toBe(10);
+    expect(first).toBe(second);
+    expect(Object.isFrozen(first)).toBe(true);
+    expect(Object.isFrozen(first.searchable)).toBe(true);
+    expect(Reflect.set(first, 'defaultSize', 99)).toBe(false);
+    expect(Reflect.set(first, 'allowed', () => true)).toBe(false);
+    expect(specToFilterConfig(spec).allowed('secret')).toBe(false);
+    expect(specToFilterConfig(spec).defaultSize).toBe(10);
   });
 });

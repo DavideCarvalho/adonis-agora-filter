@@ -3,7 +3,7 @@ import type { CustomFilterClass } from './custom_filter.js';
 import { applyCustomFilter } from './custom_filter.js';
 import { type FilterClass, isFilterClass, specFromFilterClass } from './filter_class.js';
 import type { FilterSpec } from './filter_spec.js';
-import { cachedFilterConfig } from './filter_spec.js';
+import { specToFilterConfig } from './filter_spec.js';
 import type { QueryBuilderLike } from './lucid_adapter.js';
 import { applyGroupByCount } from './lucid_adapter.js';
 import { parseFilterRequest } from './parse_request.js';
@@ -131,7 +131,7 @@ export async function groupByCountFromRequest<D>(
     typeof specOrClass === 'function' && isFilterClass(specOrClass as FilterClass)
       ? specFromFilterClass(specOrClass as FilterClass)
       : (specOrClass as FilterSpec);
-  const config = cachedFilterConfig(spec);
+  const config = specToFilterConfig(spec);
   const column = resolveGroupField(opts.field ?? parsed.groupByCount?.field, config);
   const qb = qbOrDraft as QueryBuilderLike;
   applyServerScope(qb, spec, ctx);

@@ -335,7 +335,7 @@ describe('in-memory adapter — search, sort, pagination, distinct', () => {
     ).toEqual([3, 1, 4, 2]);
   });
 
-  it('reads each row sort value at most once, and only for tied earlier keys', () => {
+  it('reads each row sort value once up front (2.x eager contract)', () => {
     let scoreReads = 0;
     let nameReads = 0;
     const scored = defineCollection<{ id: number; score: number; name: string }>({
@@ -380,8 +380,8 @@ describe('in-memory adapter — search, sort, pagination, distinct', () => {
     );
     expect(page.data.map((r) => r.id)).toEqual(expected.map((r) => r.id));
     expect(scoreReads).toBe(rows.length);
-    // The unique top score never ties, so its name is never needed.
-    expect(nameReads).toBeLessThan(rows.length);
+    // 2.x: eager key extraction reads every sort field for every row, including the unique top.
+    expect(nameReads).toBe(rows.length);
   });
 
   it('drops sorts on non-sortable fields', () => {

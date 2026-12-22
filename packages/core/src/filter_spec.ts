@@ -637,14 +637,22 @@ export function defineFilter(options: DefineFilterOptions): FilterSpec {
   return Object.freeze(spec);
 }
 
+const configCache = new WeakMap<FilterSpec, Readonly<FilterConfig>>();
+
 /**
- * Project a {@link FilterSpec} onto the per-call {@link FilterConfig} the runner's
+ * Project a {@link FilterSpec} onto the {@link FilterConfig} the runner's
  * {@link applyFilter}/{@link applyCursor} consume. The allow-lists become
  * predicates (so relation-path + depth rules survive), and `defaultSort` fields
  * are unioned into the sortable predicate so a server-declared default ordering
  * is never dropped by the client-facing sort allow-list.
+ *
+ * The derived config is memoized per {@link FilterSpec} and returned frozen:
+ * repeated calls for the same spec return the same object. Callers that need a
+ * mutable config should spread it into a new object.
  */
-export function specToFilterConfig(spec: FilterSpec): FilterConfig {
+export function specToFilterConfig(spec: FilterSpec): Readonly<FilterConfig> {
+  const cached = configCache.get(spec);
+  if (cached !== undefined) return cached;
   const defaultSortFields = new Set(spec.defaultSort.map((s) => s.field));
   // A column on a declared relation that its allow-list does not admit is always a
   // loud `InvalidColumnFilterError` (→ 400) naming the spec option to change — even
@@ -668,7 +676,7 @@ export function specToFilterConfig(spec: FilterSpec): FilterConfig {
     return false;
   };
 
-  return {
+  const config: FilterConfig = {
     allowed,
     sortable,
     ...(spec.searchable.length > 0 && { searchable: [...spec.searchable] }),
@@ -682,22 +690,8 @@ export function specToFilterConfig(spec: FilterSpec): FilterConfig {
     ...(spec.maxSize !== undefined && { maxSize: spec.maxSize }),
     throwOnInvalid: spec.throwOnInvalid,
   };
-}
-
-/**
- * Internal per-spec cache of {@link specToFilterConfig}: a {@link FilterSpec} is
- * frozen at definition time and the runner never mutates its config, so the
- * derived allow-list closures/Set can be reused across requests. The public
- * `specToFilterConfig` stays fresh per call for callers that want their own
- * copy; internal request helpers use this cache.
- */
-const configCache = new WeakMap<FilterSpec, FilterConfig>();
-
-export function cachedFilterConfig(spec: FilterSpec): FilterConfig {
-  let cached = configCache.get(spec);
-  if (cached === undefined) {
-    cached = specToFilterConfig(spec);
-    configCache.set(spec, cached);
-  }
-  return cached;
+  if (config.searchable !== undefined) Object.freeze(config.searchable);
+  const frozen = Object.freeze(config);
+  configCache.set(spec, frozen);
+  return frozen;
 }

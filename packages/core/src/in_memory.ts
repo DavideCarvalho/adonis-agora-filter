@@ -193,9 +193,6 @@ type Predicate<T> = (row: T) => boolean;
 
 type RowReader<T> = (row: T) => unknown;
 
-/** Sentinel for a not-yet-read sort value (`undefined` is a legitimate read result). */
-const UNREAD: unique symbol = Symbol('unread');
-
 function isNil(value: unknown): value is null | undefined {
   return value === null || value === undefined;
 }
@@ -443,6 +440,8 @@ export class InMemoryQueryBuilder<T extends object> implements QueryBuilderLike 
   private relationReaders: Map<string, InMemoryQueryBuilder<object>> | undefined;
   /** Compiled row readers per (unqualified) path, so hot loops skip path parsing per row. */
   private pathReaders: Map<string, RowReader<T>> | undefined;
+  /** Compiled AND-of-OR-segments matcher; invalidated whenever a clause is added. */
+  private matcher: ((row: T) => boolean) | undefined;
 
   constructor(
     readonly collection: InMemoryCollection<T>,
@@ -733,6 +732,7 @@ export class InMemoryQueryBuilder<T extends object> implements QueryBuilderLike 
 
   private add(test: Predicate<T>, or = false): this {
     this.clauses.push({ or, test });
+    this.matcher = undefined;
     return this;
   }
 
@@ -749,20 +749,61 @@ export class InMemoryQueryBuilder<T extends object> implements QueryBuilderLike 
    * them — `a AND b OR c` — so AND binds tighter than OR, exactly as the emitted SQL would.
    */
   matches(row: T): boolean {
+    return (this.matcher ?? this.compileMatcher())(row);
+  }
+
+  private compileMatcher(): (row: T) => boolean {
     const clauses = this.clauses;
-    const length = clauses.length;
-    if (length === 0) return true;
-    let result = false;
-    let segment = true;
-    for (let i = 0; i < length; i++) {
+    if (clauses.length === 0) {
+      const always = () => true;
+      this.matcher = always;
+      return always;
+    }
+    const segments: Predicate<T>[][] = [];
+    let current: Predicate<T>[] = [];
+    for (let i = 0; i < clauses.length; i++) {
       const clause = clauses[i]!;
       if (clause.or && i > 0) {
-        result ||= segment;
-        segment = true;
+        segments.push(current);
+        current = [];
       }
-      if (segment) segment = clause.test(row);
+      current.push(clause.test);
     }
-    return result || segment;
+    segments.push(current);
+    let matcher: (row: T) => boolean;
+    if (segments.length === 1) {
+      const tests = segments[0]!;
+      const count = tests.length;
+      if (count === 1) {
+        matcher = tests[0]!;
+      } else {
+        matcher = (row) => {
+          for (let i = 0; i < count; i++) {
+            if (!tests[i]!(row)) return false;
+          }
+          return true;
+        };
+      }
+    } else {
+      const segmentCount = segments.length;
+      matcher = (row) => {
+        for (let s = 0; s < segmentCount; s++) {
+          const tests = segments[s]!;
+          const count = tests.length;
+          let ok = true;
+          for (let i = 0; i < count; i++) {
+            if (!tests[i]!(row)) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) return true;
+        }
+        return false;
+      };
+    }
+    this.matcher = matcher;
+    return matcher;
   }
 
   // -- QueryBuilderLike -------------------------------------------------------------------------
@@ -913,10 +954,9 @@ export class InMemoryQueryBuilder<T extends object> implements QueryBuilderLike 
   // -- execution --------------------------------------------------------------------------------
 
   /**
-   * Sort rows by the recorded `orderBy`s. Each row's sort values are read at most once per field
-   * (memoized lazily, so a field is only read for rows whose earlier fields tied — exactly when a
-   * pairwise comparator would read it) instead of twice per comparison, turning O(n log n) reads
-   * (virtual getters, relation hops) into O(n).
+   * Sort rows by the recorded `orderBy`s. Every row's sort values are read and normalized up front
+   * once per field, so the comparator only touches pre-normalized keys and never invokes readers.
+   * (2.x: eager — virtual getters are read for every row on every sort field, not lazily on ties.)
    */
   private sortRows(rows: T[]): T[] {
     const sorts = this.sorts;
@@ -924,37 +964,33 @@ export class InMemoryQueryBuilder<T extends object> implements QueryBuilderLike 
     const kinds: FilterFieldKind[] = new Array(sortCount);
     const readers: RowReader<T>[] = new Array(sortCount);
     const fixed: boolean[] = new Array(sortCount);
+    const desc: boolean[] = new Array(sortCount);
     for (let i = 0; i < sortCount; i++) {
-      const field = (sorts[i] as SortItem).field;
-      const kind = this.kindOf(field).kind;
+      const sort = sorts[i] as SortItem;
+      const kind = this.kindOf(sort.field).kind;
       kinds[i] = kind;
-      readers[i] = this.compileReader(field);
+      readers[i] = this.compileReader(sort.field);
       fixed[i] = kind !== 'json' && kind !== 'unknown';
+      desc[i] = sort.direction === 'desc';
     }
     const entries: { row: T; values: unknown[] }[] = new Array(rows.length);
-    for (let i = 0; i < rows.length; i++) {
-      entries[i] = {
-        row: rows[i]!,
-        values: new Array<unknown>(sortCount).fill(UNREAD),
-      };
-    }
-    const valueAt = (entry: { row: T; values: unknown[] }, i: number): unknown => {
-      let value = entry.values[i];
-      if (value === UNREAD) {
-        const raw = readers[i]!(entry.row);
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r]!;
+      const values: unknown[] = new Array(sortCount);
+      for (let i = 0; i < sortCount; i++) {
+        const raw = readers[i]!(row);
         if (fixed[i]) {
-          value = isNil(raw) ? NIL_SORT : (normalize(raw, kinds[i]!) ?? UNCASTABLE);
+          values[i] = isNil(raw) ? NIL_SORT : (normalize(raw, kinds[i]!) ?? UNCASTABLE);
         } else {
-          value = raw;
+          values[i] = raw;
         }
-        entry.values[i] = value;
       }
-      return value;
-    };
+      entries[r] = { row, values };
+    }
     entries.sort((a, b) => {
       for (let i = 0; i < sortCount; i++) {
-        const va = valueAt(a, i);
-        const vb = valueAt(b, i);
+        const va = a.values[i];
+        const vb = b.values[i];
         let c: number;
         if (fixed[i]) {
           if (va === NIL_SORT) c = vb === NIL_SORT ? 0 : 1;
@@ -964,7 +1000,7 @@ export class InMemoryQueryBuilder<T extends object> implements QueryBuilderLike 
         } else {
           c = this.compareValues(va, vb, kinds[i]!);
         }
-        if (c !== 0) return (sorts[i] as SortItem).direction === 'desc' ? -c : c;
+        if (c !== 0) return desc[i] ? -c : c;
       }
       return 0;
     });

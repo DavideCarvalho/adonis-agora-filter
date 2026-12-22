@@ -6,7 +6,7 @@ import {
   methodForKey,
   specFromFilterClass,
 } from './filter_class.js';
-import { cachedFilterConfig, type FilterSpec } from './filter_spec.js';
+import { type FilterSpec, specToFilterConfig } from './filter_spec.js';
 import { readCursorParams } from './list_api.js';
 import { applyColumnFilters, type QueryBuilderLike } from './lucid_adapter.js';
 import type { ColumnFilter } from './operators.js';
@@ -156,7 +156,7 @@ function applySpec(
       ? { ...parsed, vectorSimilarity: options.vectorSimilarity }
       : parsed;
   applyServerScope(query, spec, ctx);
-  return applyFilter(query, withDefaultSort(withVector, spec), cachedFilterConfig(spec));
+  return applyFilter(query, withDefaultSort(withVector, spec), specToFilterConfig(spec));
 }
 
 /**
@@ -260,7 +260,7 @@ export function applyCursorFromRequest(
   };
   applyServerScope(query, spec, ctx);
   const config: CursorConfig = {
-    ...cachedFilterConfig(spec),
+    ...specToFilterConfig(spec),
     ...(options.primaryKey !== undefined && { primaryKey: options.primaryKey }),
   };
   return applyCursor(query, full, config);
